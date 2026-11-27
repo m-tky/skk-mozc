@@ -26,6 +26,7 @@
 #include "../util/utf8.h"
 #include "protocol/commands.pb.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -210,24 +211,7 @@ bool preeditCoversYomi(const mc::Output &out, const std::string &yomi) {
     return !yomi.empty() && concatenatePreeditKeys(out) == yomi;
 }
 
-// all_candidate_words describes the currently focused preedit segment. Use
-// that segment's reading when CandidateWord.key is absent, rather than
-// defaulting to the whole yomi. This preserves the unconverted suffix through
-// the panel's existing partial-commit path.
-std::string focusedSegmentReading(const mc::Output &out,
-                                  const std::string &yomi) {
-    if (!out.has_preedit() || out.preedit().segment_size() == 0) return yomi;
-    int index = 0;
-    if (out.preedit().has_highlighted_position()) {
-        const int highlighted =
-            static_cast<int>(out.preedit().highlighted_position());
-        if (highlighted >= 0 && highlighted < out.preedit().segment_size()) {
-            index = highlighted;
-        }
-    }
-    const auto &key = out.preedit().segment(index).key();
-    return key.empty() ? yomi : key;
-}
+int extractFocusedSegment(const mc::Output &out);
 
 void extractTopCandidates(const mc::Output &out,
                           int max_candidates,
@@ -242,14 +226,35 @@ void extractTopCandidates(const mc::Output &out,
         dst.push_back(std::move(c));
     }
     if (out.has_all_candidate_words()) {
-        const std::string fallback_reading = focusedSegmentReading(out, yomi);
+        std::string fallback_reading = yomi;
+        std::string prefix_reading;
+        std::string prefix_value;
+        if (out.has_preedit() && out.preedit().segment_size() > 0) {
+            const int focused = std::max(0, extractFocusedSegment(out));
+            const auto &pre = out.preedit();
+            fallback_reading = pre.segment(focused).key();
+            // After Tab, the candidate is for a later segment. Prepend the
+            // preceding surfaces and readings so selection cannot drop them
+            // (or mistake a repeated reading for the first segment).
+            for (int i = 0; i < focused; ++i) {
+                if (pre.segment(i).key().empty() || pre.segment(i).value().empty()) {
+                    return;
+                }
+                prefix_reading += pre.segment(i).key();
+                prefix_value += pre.segment(i).value();
+            }
+        }
         const auto &all = out.all_candidate_words();
         dst.reserve(dst.size() + static_cast<size_t>(all.candidates_size()));
         for (int i = 0; i < all.candidates_size() &&
                         static_cast<int>(dst.size()) < max_candidates;
              ++i) {
-            dst.push_back(
-                fromCandidateWord(all.candidates(i), fallback_reading));
+            auto candidate = fromCandidateWord(all.candidates(i), fallback_reading);
+            if (candidate.reading.empty() || candidate.value.empty()) continue;
+            candidate.reading.insert(0, prefix_reading);
+            if (yomi.compare(0, candidate.reading.size(), candidate.reading) != 0) continue;
+            candidate.value.insert(0, prefix_value);
+            dst.push_back(std::move(candidate));
         }
     }
 }

@@ -40,18 +40,23 @@ namespace {
 // commit + learning side-effect through it.
 class CallbackCandidateWord : public fcitx::CandidateWord {
 public:
-    CallbackCandidateWord(fcitx::Text text,
-                          std::function<void(fcitx::InputContext *)> cb)
+    using Callback = std::function<void(fcitx::InputContext *, bool)>;
+    CallbackCandidateWord(fcitx::Text text, Callback cb)
         : fcitx::CandidateWord(std::move(text)), cb_(std::move(cb)) {}
-    CallbackCandidateWord(fcitx::Text text, fcitx::Text comment,
-                          std::function<void(fcitx::InputContext *)> cb)
+    CallbackCandidateWord(fcitx::Text text, fcitx::Text comment, Callback cb)
         : fcitx::CandidateWord(std::move(text)), cb_(std::move(cb)) {
         setComment(std::move(comment));
     }
-    void select(fcitx::InputContext *ic) const override { cb_(ic); }
+    void select(fcitx::InputContext *ic) const override { commit(ic, true); }
+
+    void commit(fcitx::InputContext *ic, bool continue_conversion) const {
+        // Keep the old panel alive while its callback installs a new one.
+        const auto keep_list_alive = ic->inputPanel().candidateList();
+        cb_(ic, continue_conversion);
+    }
 
 private:
-    std::function<void(fcitx::InputContext *)> cb_;
+    Callback cb_;
 };
 
 } // namespace
@@ -97,7 +102,7 @@ using ::skk_mozc::libskkCurrentYomi;
 // rom-kana rule will fold BACK into that hiragana when typed in hiragana mode.
 // Used to re-inject the remainder yomi after a partial Mozc commit:
 //   user picks 「右」 out of ▽みぎはし's mozc panel → remainder is 「はし」 →
-//   we feed "Hashi" so libskk lands in ▽はし mode and the user can SPC again.
+//   we feed "H a s h i" so libskk lands in ▽はし for editing or typing.
 //
 // `start_henkan` capitalises the first romaji letter so SKK enters ▽ mode on
 // the first kana (uppercase letter == start-preedit + that kana in default
@@ -182,12 +187,8 @@ std::string kanaToRomajiForLibskk(const std::string &kana, bool start_henkan) {
             }
         }
         if (!romaji) {
-            // Unknown character (e.g. mid-romaji garbage, latin, punct). Pass
-            // it through verbatim and hope libskk does something reasonable.
-            out += ch1;
-            i += len1;
-            first = false;
-            continue;
+            // No safe romaji round-trip for this character.
+            return {};
         }
         if (first && start_henkan) {
             // Uppercase first letter == start-preedit trigger in libskk's
@@ -201,7 +202,13 @@ std::string kanaToRomajiForLibskk(const std::string &kana, bool start_henkan) {
         first = false;
         i += step;
     }
-    return out;
+    // libskk parses a space-separated sequence of key names.
+    std::string keys;
+    for (char c : out) {
+        if (!keys.empty()) keys += ' ';
+        keys += c;
+    }
+    return keys;
 }
 
 } // namespace
@@ -223,14 +230,6 @@ struct MozcIntegration::Impl {
     bool panel_active = false;
     std::string panel_yomi;
 
-    // Set true by a candidate's select() callback when it has already taken
-    // care of libskk's preedit state — specifically, when a partial Mozc
-    // candidate (one whose reading is a prefix of panel_yomi) commits its
-    // surface AND re-feeds the remainder yomi back into libskk as ▽<rest>.
-    // handlePanelKey_ checks this AFTER select() returns and passes
-    // reset_libskk=false to clearMozcPanel, so the ▽<rest> we just typed
-    // back in survives.
-    bool skip_libskk_reset_on_panel_clear = false;
 };
 
 MozcIntegration::MozcIntegration(SkkContext *libskk_context,
@@ -299,6 +298,9 @@ void installMergedPanel(MozcIntegration::Impl *impl,
 // when we commit so libskk doesn't keep showing ▽yomi after we wrote text).
 void clearMozcPanel(MozcIntegration::Impl *impl, fcitx::InputContext *ic,
                     bool reset_libskk);
+
+bool openMergedPanel(MozcIntegration::Impl *impl, fcitx::InputContext *ic,
+                     const std::string &yomi, bool continuation);
 
 // Live SKK dict lookup against every dict the engine has. Used by both the
 // initial SPC interception and the refinement-rebuild path.
@@ -433,7 +435,7 @@ void installMergedPanel(MozcIntegration::Impl *impl,
             c.reading.empty() ? yomi : c.reading;
         auto *self = impl;
         auto cb = [self, text, cand_reading, yomi, segments, segments_concat]
-                  (fcitx::InputContext *ictx) {
+                  (fcitx::InputContext *ictx, bool continue_conversion) {
             SKK_MOZC_LOG(
                 "panel: commit \"%s\" reading=\"%s\" panel_yomi=\"%s\"",
                 text.c_str(), cand_reading.c_str(), yomi.c_str());
@@ -448,7 +450,8 @@ void installMergedPanel(MozcIntegration::Impl *impl,
             // each bunsetsu independently. This way next time the user
             // converts a sub-phrase ("やきにくていしょく"), the SKK personal
             // dict has it as a direct hit and beats mozc to position #1.
-            if (!segments_concat.empty() && text == segments_concat) {
+            if (cand_reading == yomi && !segments_concat.empty() &&
+                text == segments_concat) {
                 for (const auto &seg : segments) {
                     if (seg.candidates.empty()) continue;
                     learnIntoUserDict(self, seg.reading,
@@ -458,49 +461,32 @@ void installMergedPanel(MozcIntegration::Impl *impl,
                              segments.size());
             }
 
-            // Partial-commit handling: when the chosen candidate's reading is
-            // a strict prefix of the panel yomi (Mozc per-segment candidate
-            // like 「右」 with reading「みぎ」 from panel yomi「みぎはし」), the
-            // user expects the REMAINDER (「はし」) to stay live so they can
-            // hit SPC again and pick e.g. 「端」.
-            //
-            // We translate the remainder back into romaji and feed it through
-            // libskk so it lands in ▽<remainder> mode. clearMozcPanel is
-            // about to be called by handlePanelKey_ — we set the skip flag
-            // so that call does NOT wipe libskk's freshly-injected preedit.
-            if (cand_reading.size() < yomi.size() &&
-                yomi.compare(0, cand_reading.size(), cand_reading) == 0 &&
-                self->libskk_ctx) {
-                std::string remainder = yomi.substr(cand_reading.size());
-                std::string romaji =
-                    kanaToRomajiForLibskk(remainder, /*start_henkan=*/true);
-                SKK_MOZC_LOG(
-                    "panel: partial commit — remainder yomi=\"%s\" → "
-                    "feeding \"%s\" back into libskk",
-                    remainder.c_str(), romaji.c_str());
-                // Wipe libskk's stale ▽<panel_yomi> preedit. We can't use
-                // full_reset here because it clears OUR panel too; go
-                // straight to skk_context_reset.
-                skk_context_reset(self->libskk_ctx);
-                if (!romaji.empty()) {
-                    skk_context_process_key_events(
-                        self->libskk_ctx, romaji.c_str());
-                }
-                self->skip_libskk_reset_on_panel_clear = true;
+            // End the old conversion before starting one for the suffix.
+            clearMozcPanel(self, ictx, /*reset_libskk=*/true);
+            if (cand_reading.size() >= yomi.size() ||
+                yomi.compare(0, cand_reading.size(), cand_reading) != 0) {
+                return;
             }
-            // NOTE: do NOT call clearMozcPanel(self, ictx, ...) from here.
-            // We are executing inside CallbackCandidateWord::select, which
-            // was reached via list->candidate(idx).select(ic). Calling
-            // clearMozcPanel would invoke ic->inputPanel().reset(), which
-            // destroys the very CandidateList that owns this lambda — i.e.
-            // destroys *this CallbackCandidateWord* while its select() body
-            // is still on the call stack. That is undefined behaviour and
-            // matches the user-reported "candidates が一番下まで来てから
-            // non-Space を打つと crash" symptom (fcitx5's IOEventCallback
-            // catches the resulting exception → FCITX_FATAL → abort).
-            // Panel teardown is now done by the caller (handlePanelKey_)
-            // *after* select() returns, so the candidate list is destroyed
-            // only when no one is iterating over it any more.
+            const auto remainder = yomi.substr(cand_reading.size());
+            // Restore an editable ▽ suffix where the typing rule allows it.
+            // The next panel uses the original suffix, not this round-trip.
+            if (self->libskk_ctx) {
+                auto keys = kanaToRomajiForLibskk(remainder, true);
+                if (!keys.empty()) {
+                    skk_context_process_key_events(self->libskk_ctx, keys.c_str());
+                }
+            }
+            const bool restored = self->libskk_ctx &&
+                libskkCurrentYomi(self->libskk_ctx) == remainder;
+            if (!restored && self->libskk_ctx) {
+                skk_context_reset(self->libskk_ctx);
+            }
+            if (continue_conversion) {
+                openMergedPanel(self, ictx, remainder, /*continuation=*/true);
+            } else if (!restored) {
+                // Preserve the reading without swallowing the typed key.
+                ictx->commitString(remainder);
+            }
         };
         if (!desc.empty()) {
             fcitx_list->append<CallbackCandidateWord>(
@@ -728,14 +714,25 @@ bool MozcIntegration::maybeOpenMozcPanel_(fcitx::KeyEvent &keyEvent,
         return false;
     }
 
+    if (!openMergedPanel(impl_.get(), ic, yomi, /*continuation=*/false)) {
+        return false;
+    }
+    keyEvent.filterAndAccept();
+    return true;
+}
+
+namespace {
+
+bool openMergedPanel(MozcIntegration::Impl *impl, fcitx::InputContext *ic,
+                     const std::string &yomi, bool continuation) {
     // Look up libskk's own candidates BEFORE consuming the key. We don't let
     // libskk process SPC because that would transition it into ▼ mode and
     // make state management nightmarish; instead we read the dicts directly.
-    auto skk_cands = lookupSkkCandidates(impl_.get(), yomi);
+    auto skk_cands = lookupSkkCandidates(impl, yomi);
 
     SKK_MOZC_LOG("SPC: querying mozc with yomi=\"%s\" (skk hits=%zu)",
                  yomi.c_str(), skk_cands.size());
-    auto mozc_out = impl_->client->convert(yomi);
+    auto mozc_out = impl->client->convert(yomi);
     SKK_MOZC_LOG("SPC: mozc=%s top=%zu segs=%zu",
                  mozc_out ? "ok" : "miss",
                  mozc_out ? mozc_out->top_candidates.size() : 0,
@@ -743,7 +740,7 @@ bool MozcIntegration::maybeOpenMozcPanel_(fcitx::KeyEvent &keyEvent,
 
     // If neither SKK nor mozc returned anything useful, let libskk own the
     // SPC (it'll likely enter register mode for the unknown yomi).
-    if (skk_cands.empty() &&
+    if (!continuation && skk_cands.empty() &&
         (!mozc_out || mozc_out->top_candidates.empty())) {
         SKK_MOZC_LOG("SPC: nothing to show — deferring to libskk");
         return false;
@@ -756,30 +753,34 @@ bool MozcIntegration::maybeOpenMozcPanel_(fcitx::KeyEvent &keyEvent,
         mi.mozc_candidates = std::move(mozc_out->top_candidates);
     }
     auto merged = mergeCandidates(mi);
-    if (merged.empty()) return false;
+    if (merged.empty()) {
+        if (!continuation) return false;
+        // Keep the suffix selectable even when both sources have no hits.
+        MergedCandidate literal;
+        literal.value = yomi;
+        literal.reading = yomi;
+        merged.push_back(std::move(literal));
+    }
 
     SKK_MOZC_LOG("SPC: opening merged panel (%zu candidates)", merged.size());
     std::vector<MozcSegment> segs;
     if (mozc_out) segs = mozc_out->segments;
-    installMergedPanel(impl_.get(), ic, yomi, std::move(merged), segs);
+    installMergedPanel(impl, ic, yomi, std::move(merged), segs);
 
     // Refinement sub-mode: arm a live mozc session so Shift+←/→ + Tab can
     // re-segment the conversion. By design only those four keys reach the
     // refiner — Enter / Space / digits / Esc stay with the panel — so the
     // double-commit regression (see panel_dispatch_test REGRESSION cases)
     // cannot recur.
-    if (mozc_out && segs.size() >= 2 && impl_->client) {
-        if (auto session = impl_->client->beginRefinement(yomi)) {
-            impl_->refiner =
+    if (mozc_out && !segs.empty()) {
+        if (auto session = impl->client->beginRefinement(yomi)) {
+            impl->refiner =
                 std::make_unique<Refiner>(std::move(session), yomi);
             SKK_MOZC_LOG("SPC: refinement sub-mode armed");
         }
     }
-    keyEvent.filterAndAccept();
     return true;
 }
-
-namespace {
 
 // Map a fcitx5 KeyEvent to the dispatcher's neutral PanelKey enum so the
 // decision tree can be unit-tested without fcitx5 in the build. The
@@ -890,17 +891,6 @@ bool MozcIntegration::handlePanelKey_(fcitx::KeyEvent &keyEvent,
                  static_cast<int>(decision.action), decision.page_index);
 
     using A = skk_mozc::dispatch::PanelAction;
-    // The candidate's select() callback may need to leave libskk in a
-    // freshly-injected ▽<remainder> state (partial Mozc commit path). It
-    // signals this via impl_->skip_libskk_reset_on_panel_clear. We snapshot
-    // the flag AFTER select() returns and pass its negation to
-    // clearMozcPanel — and we always clear the flag here so each press
-    // starts clean.
-    auto teardown_after_select = [&]() {
-        bool reset = !impl_->skip_libskk_reset_on_panel_clear;
-        impl_->skip_libskk_reset_on_panel_clear = false;
-        clearMozcPanel(impl_.get(), ic, /*reset_libskk=*/reset);
-    };
     auto refresh_ui = [&]() {
         // Updating the inline preedit on every navigation crashed fcitx5
         // with 'CommonCandidateList: invalid index' near page boundaries
@@ -918,45 +908,25 @@ bool MozcIntegration::handlePanelKey_(fcitx::KeyEvent &keyEvent,
     case A::Ignore:
         keyEvent.filterAndAccept();
         return true;
-    case A::Commit: {
-        // IMPORTANT: tear the panel down AFTER select() returns, never from
-        // inside the candidate's select callback — that would destroy this
-        // CandidateWord while we're still executing its select() body. See
-        // the long NOTE in installMergedPanel's cb_ for the symptom.
-        //
-        // ALSO IMPORTANT: candidateFromAll(int) takes a GLOBAL index;
-        // candidate(int) is page-relative. globalCursorIndex() is global,
-        // so the global accessor is the matching one. Passing the global
-        // cursor to candidate() crashed at cursor positions outside page 0
-        // with "invalid index" — the user-visible "bottom 候補で commit
-        // が効かない" regression.
-        int idx = list->globalCursorIndex();
-        if (idx >= 0 && idx < list->totalSize()) {
-            list->candidateFromAll(idx).select(ic);
-        }
-        teardown_after_select();
-        keyEvent.filterAndAccept();
-        return true;
-    }
+    case A::Commit:
     case A::CommitAtPage: {
-        int page_start = list->currentPage() * list->pageSize();
-        int idx = page_start + decision.page_index;
+        const int idx = decision.action == A::Commit
+            ? list->globalCursorIndex()
+            : list->currentPage() * list->pageSize() + decision.page_index;
         if (idx >= 0 && idx < list->totalSize()) {
             list->candidateFromAll(idx).select(ic);
         }
-        teardown_after_select();
         keyEvent.filterAndAccept();
         return true;
     }
     case A::CommitAndForward: {
-        // Commit the focused candidate, fully reset libskk (so it is in
-        // direct mode), then return false WITHOUT filterAndAccept'ing so the
-        // typed key continues through SkkState::keyEvent to libskk — which
-        // then begins a new SKK input from the typed character.
-        int idx = list->globalCursorIndex();
+        // Forward the typed key to libskk, not to a new candidate panel.
+        const int idx = list->globalCursorIndex();
         if (idx >= 0 && idx < list->totalSize()) {
-            list->candidateFromAll(idx).select(ic);
-            teardown_after_select();
+            const auto &candidate = list->candidateFromAll(idx);
+            if (auto *word = dynamic_cast<const CallbackCandidateWord *>(&candidate)) {
+                word->commit(ic, /*continue_conversion=*/false);
+            }
         } else {
             clearMozcPanel(impl_.get(), ic, /*reset_libskk=*/false);
         }

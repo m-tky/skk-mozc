@@ -19,7 +19,7 @@ SKK's input philosophy is preserved (explicit conversion boundaries, ▽ / ▼ m
   - `Shift+←/→` shrink / grow the focused bunsetsu
   - `Tab / Shift+Tab` move focus
   - `Space` cycle the focused bunsetsu's candidates
-  - `Enter` commit (learns each segment to the SKK user dictionary)
+  - `Enter` commits the selected candidate. Selecting a prefix-only candidate commits that prefix and immediately opens candidates for the remaining reading.
   - `ESC` / `C-g` abort refinement and return to plain SKK ▽
 
 We never call SUBMIT on the Mozc side, so Mozc's own `user_history` stays untouched. All learning lives in your SKK personal dictionary.

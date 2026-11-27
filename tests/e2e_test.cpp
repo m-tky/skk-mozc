@@ -140,6 +140,42 @@ int main(int argc, char **argv) {
                      {"A", "s", "a", "h", "i", "s", "h", "i", "n",
                       "b", "u", "n", "n", "space", "Return"});
 
+            // === Partial commit: split あさひしんぶん into あさひ / しんぶん.
+            // Selecting 朝日 must immediately open candidates for しんぶん.
+            for (bool ui_select : {false, true}) {
+                sendKeys(testfrontend, uuid,
+                         {"A", "s", "a", "h", "i", "s", "h", "i", "n",
+                          "b", "u", "n", "n", "space", "Shift+Left",
+                          "Shift+Left", "Shift+Left", "Shift+Left"});
+                for (int i = 0; i < 40 && focusedCandidateText(ic) != "朝日"; ++i) {
+                    sendKeys(testfrontend, uuid, {"space"});
+                }
+                if (focusedCandidateText(ic) != "朝日") {
+                    std::fprintf(stderr, "[FAIL] partial commit: no 朝日 candidate\n");
+                    ++failures;
+                } else {
+                    testfrontend->call<ITestFrontend::pushCommitExpectation>("朝日");
+                    if (ui_select) {
+                        // Exercise CandidateWord::select directly, as a UI
+                        // click does without going through key dispatch.
+                        auto list = std::dynamic_pointer_cast<CommonCandidateList>(
+                            ic->inputPanel().candidateList());
+                        list->candidate(list->cursorIndex()).select(ic);
+                    } else {
+                        sendKeys(testfrontend, uuid, {"Return"});
+                    }
+                    if (focusedCandidateText(ic) != "新聞" ||
+                        ic->inputPanel().clientPreedit().toString() != "新聞") {
+                        std::fprintf(stderr, "[FAIL] partial commit: no 新聞 continuation\n");
+                        ++failures;
+                    } else {
+                        testfrontend->call<ITestFrontend::pushCommitExpectation>("新聞");
+                        sendKeys(testfrontend, uuid, {"Return"});
+                    }
+                }
+                sendKeys(testfrontend, uuid, {"Escape"});
+            }
+
             // === Scenario 2: the user-reported multi-bunsetsu
             //     "Yakinikuteisyokugatabetainaa SPC ENTER" regression ===
             // Old buggy code committed two strings (the refiner's
