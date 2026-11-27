@@ -2,8 +2,7 @@
  * SPDX-FileCopyrightText: 2026 fcitx5-skk-mozc contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Façade that the patched skk.cpp talks to. Keeps the patch small: 3
- * call-sites referencing this single header.
+ * Façade for the Mozc candidate panel used by the patched skk.cpp.
  *
  * Lifetime: one instance per SkkState (i.e., per input context), owned via
  * std::unique_ptr from SkkState.
@@ -17,8 +16,7 @@
 #include <string>
 #include <vector>
 
-// Forward-decl rather than #include fcitx5 headers so this file can be lifted
-// into a CLI build (no fcitx5 link needed) for unit tests.
+// Keep fcitx5 and libskk headers out of this interface.
 namespace fcitx {
 class KeyEvent;
 class InputContext;
@@ -28,13 +26,10 @@ class InputContext;
 // yomi / candidates and to inject learning into the user dict.
 extern "C" {
 typedef struct _SkkContext SkkContext;
-typedef struct _SkkCandidateList SkkCandidateList;
 typedef struct _SkkDict SkkDict;
 }
 
 namespace skk_mozc {
-
-class MozcClient;
 
 struct IntegrationOptions {
     bool mozc_enabled = true;
@@ -92,23 +87,8 @@ public:
     using ConfigAccessor = std::function<SkkConfigSnapshot()>;
     void setConfigAccessor(ConfigAccessor accessor);
 
-    // Called from the *top* of SkkState::keyEvent. Returns true if the
-    // refinement sub-mode consumed the key (in which case the caller skips
-    // libskk dispatch and the rest of its keyEvent).
-    bool handleKey(fcitx::KeyEvent &keyEvent,
-                   fcitx::InputContext *ic);
-
-    // Called from SkkState::updateUI after libskk has produced its candidate
-    // list. Inspects the libskk SkkCandidateList and, if we are in a state
-    // where mozc augmentation makes sense (▽ mode with a multi-char yomi),
-    // builds a merged candidate list and pushes it onto fcitx5's input panel.
-    void augmentCandidates(fcitx::InputContext *ic,
-                           SkkCandidateList *libskk_candidates);
-
-    // Called when SKK commits text from a merged candidate; routes the
-    // learning back into libskk's user dict.
-    void recordCommit(const std::string &yomi,
-                      const std::string &surface);
+    // Called before libskk dispatch. Returns true if the key was consumed.
+    bool handleKey(fcitx::KeyEvent &keyEvent, fcitx::InputContext *ic);
 
     // True while the mozc-driven panel owns the candidate-list slot of the
     // input panel. Patched skk.cpp's updateUI() checks this so it does not
