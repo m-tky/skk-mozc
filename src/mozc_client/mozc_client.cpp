@@ -169,10 +169,13 @@ struct SessionTeardown {
 };
 
 MozcCandidate fromCandidateWord(const mc::CandidateWord &cw,
-                                const std::string &yomi) {
+                                const std::string &segment_reading) {
     MozcCandidate out;
     out.value = cw.value();
-    out.reading = cw.has_key() ? cw.key() : yomi;
+    // CandidateWord.key is a content key and can omit particles such as
+    // から, even though CandidateWord.value includes them. Conversion
+    // consumes the whole focused preedit segment regardless of candidate.
+    out.reading = segment_reading;
     // Use mozc-provided rank as a cost proxy (lower = more likely). The merger
     // only needs ordering, not absolute magnitude.
     out.cost = cw.has_index() ? static_cast<int32_t>(cw.index()) : 0;
@@ -226,13 +229,13 @@ void extractTopCandidates(const mc::Output &out,
         dst.push_back(std::move(c));
     }
     if (out.has_all_candidate_words()) {
-        std::string fallback_reading = yomi;
+        std::string segment_reading = yomi;
         std::string prefix_reading;
         std::string prefix_value;
         if (out.has_preedit() && out.preedit().segment_size() > 0) {
             const int focused = std::max(0, extractFocusedSegment(out));
             const auto &pre = out.preedit();
-            fallback_reading = pre.segment(focused).key();
+            segment_reading = pre.segment(focused).key();
             // After Tab, the candidate is for a later segment. Prepend the
             // preceding surfaces and readings so selection cannot drop them
             // (or mistake a repeated reading for the first segment).
@@ -249,7 +252,7 @@ void extractTopCandidates(const mc::Output &out,
         for (int i = 0; i < all.candidates_size() &&
                         static_cast<int>(dst.size()) < max_candidates;
              ++i) {
-            auto candidate = fromCandidateWord(all.candidates(i), fallback_reading);
+            auto candidate = fromCandidateWord(all.candidates(i), segment_reading);
             if (candidate.reading.empty() || candidate.value.empty()) continue;
             candidate.reading.insert(0, prefix_reading);
             if (yomi.compare(0, candidate.reading.size(), candidate.reading) != 0) continue;
@@ -277,14 +280,15 @@ void extractSegments(const mc::Output &out,
 }
 
 int extractFocusedSegment(const mc::Output &out) {
-    if (!out.has_preedit() || !out.preedit().has_highlighted_position()) {
-        return -1;
+    if (!out.has_preedit()) return -1;
+    // highlighted_position is a character offset, not a segment index.
+    const auto &pre = out.preedit();
+    for (int i = 0; i < pre.segment_size(); ++i) {
+        if (pre.segment(i).annotation() == mc::Preedit::Segment::HIGHLIGHT) {
+            return i;
+        }
     }
-    // mozc's highlighted_position is the segment index of the HIGHLIGHT
-    // annotation, which matches what the user sees as the focused bunsetsu.
-    int idx = static_cast<int>(out.preedit().highlighted_position());
-    if (idx < 0 || idx >= out.preedit().segment_size()) return -1;
-    return idx;
+    return -1;
 }
 
 MozcConversionResult outputToResult(const mc::Output &out,

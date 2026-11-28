@@ -176,6 +176,30 @@ int main(int argc, char **argv) {
                 sendKeys(testfrontend, uuid, {"Escape"});
             }
 
+            // Mozc's content key for 最初から may omit から, but its
+            // converted segment consumes さいしょから, not just さいしょ.
+            sendKeys(testfrontend, uuid,
+                     {"S", "a", "i", "s", "y", "o", "k", "a", "r", "a",
+                      "m", "o", "n", "d", "a", "i", "space"});
+            for (int i = 0; i < 40 && focusedCandidateText(ic) != "最初から"; ++i) {
+                sendKeys(testfrontend, uuid, {"space"});
+            }
+            if (focusedCandidateText(ic) != "最初から") {
+                std::fprintf(stderr, "[FAIL] partial commit: no 最初から candidate\n");
+                ++failures;
+            } else {
+                testfrontend->call<ITestFrontend::pushCommitExpectation>("最初から");
+                sendKeys(testfrontend, uuid, {"Return"});
+                if (focusedCandidateText(ic) != "問題") {
+                    std::fprintf(stderr, "[FAIL] partial commit: expected only もんだい after 最初から\n");
+                    ++failures;
+                } else {
+                    testfrontend->call<ITestFrontend::pushCommitExpectation>("問題");
+                    sendKeys(testfrontend, uuid, {"Return"});
+                }
+            }
+            sendKeys(testfrontend, uuid, {"Escape"});
+
             // === Scenario 2: the user-reported multi-bunsetsu
             //     "Yakinikuteisyokugatabetainaa SPC ENTER" regression ===
             // Old buggy code committed two strings (the refiner's
